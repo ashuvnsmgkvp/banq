@@ -1,0 +1,176 @@
+name: CD — Deploy to Testing
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: 'Force deploy even if CI is pending'
+        required: false
+        default: 'false'
+
+concurrency:
+  group: deploy-testing
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+  IMAGE_TAG: testing-${{ github.sha }}
+  ENVIRONMENT: testing
+  DEPLOY_URL: https://testing.banquetpro.com
+
+jobs:
+  # ──────────────────────────────────────────────────────────────────────────
+  # 1. Build & Push All Images
+  # ──────────────────────────────────────────────────────────────────────────
+  build-and-push:
+    name: Build & Push Images (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service:
+          - api-gateway
+          - identity-service
+          - tenant-service
+          - crm-service
+          - booking-service
+          - event-ops-service
+          - staff-service
+          - inventory-service
+          - kitchen-service
+          - finance-service
+          - workflow-service
+          - notification-service
+          - reporting-service
+          - ai-service
+          - file-service
+          - web-admin
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Determine build context
+        id: context
+        run: |
+          if [[ "${{ matrix.service }}" == "web-admin" ]]; then
+            echo "context=./frontend/web-admin" >> $GITHUB_OUTPUT
+          else
+            echo "context=./services/${{ matrix.service }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build and push ${{ matrix.service }}
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ steps.context.outputs.context }}
+          target: production
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ matrix.service }}:${{ env.IMAGE_TAG }}
+            ${{ env.REGISTRY }}/${{ matrix.service }}:testing-latest
+          cache-from: type=gha,scope=${{ matrix.service }}-testing
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}-testing
+          build-args: |
+            BUILD_ENV=testing
+            GIT_SHA=${{ github.sha }}
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 2. Deploy to Testing Server
+  # ──────────────────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to Testing
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment:
+      name: testing
+      url: ${{ env.DEPLOY_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.TESTING_SERVER_HOST }}
+          username: ${{ secrets.TESTING_SERVER_USER }}
+          key: ${{ secrets.TESTING_SSH_PRIVATE_KEY }}
+          script: |
+            set -e
+
+            cd /opt/banquetpro
+
+            # Pull latest compose files
+            git fetch origin develop
+            git checkout origin/develop -- docker-compose.yml docker-compose.testing.yml infrastructure/
+
+            # Write environment file
+            echo "${{ secrets.TESTING_ENV_FILE }}" > .env
+
+            # Set image tag
+            export IMAGE_TAG=${{ env.IMAGE_TAG }}
+            export REGISTRY=${{ env.REGISTRY }}
+
+            # Pull new images
+            docker compose -f docker-compose.yml -f docker-compose.testing.yml pull
+
+            # Run database migrations before switching traffic
+            docker compose -f docker-compose.yml -f docker-compose.testing.yml run --rm api-gateway npm run migration:run
+
+            # Rolling update — bring up new containers, then remove old
+            docker compose -f docker-compose.yml -f docker-compose.testing.yml up -d --remove-orphans
+
+            # Health check
+            sleep 15
+            curl -sf http://localhost:3000/health || (docker compose logs api-gateway && exit 1)
+
+            # Cleanup dangling images
+            docker image prune -f
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 3. Smoke Tests
+  # ──────────────────────────────────────────────────────────────────────────
+  smoke-tests:
+    name: Smoke Tests on Testing
+    runs-on: ubuntu-latest
+    needs: deploy
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run smoke tests against testing environment
+        run: |
+          npm ci
+          SMOKE_TEST_URL=${{ env.DEPLOY_URL }} npm run test:smoke
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 4. Notify
+  # ──────────────────────────────────────────────────────────────────────────
+  notify:
+    name: Notify Deployment
+    runs-on: ubuntu-latest
+    needs: [deploy, smoke-tests]
+    if: always()
+    steps:
+      - name: Notify Slack
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "${{ needs.deploy.result == 'success' && needs.smoke-tests.result == 'success' && '✅' || '❌' }} *Testing Deployment* — ${{ github.ref_name }} @ `${{ github.sha }}`\n${{ env.DEPLOY_URL }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        if: env.SLACK_WEBHOOK_URL != ''

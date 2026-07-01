@@ -1,0 +1,110 @@
+# ─── Node.js ───────────────────────────────────────────────────────────────
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnp
+.pnp.js
+.yarn/cache
+.yarn/unplugged
+.yarn/build-state.yml
+.yarn/install-state.gz
+
+# ─── Build outputs ─────────────────────────────────────────────────────────
+dist/
+build/
+.next/
+out/
+.nuxt/
+.output/
+.cache/
+.parcel-cache/
+*.tsbuildinfo
+
+# ─── Environment files ─────────────────────────────────────────────────────
+.env
+.env.local
+.env.development
+.env.production
+.env.testing
+.env.uat
+# Keep examples committed
+!.env.example
+!.env.testing.example
+!.env.uat.example
+!.env.production.example
+
+# ─── Logs ──────────────────────────────────────────────────────────────────
+logs/
+*.log
+pids/
+*.pid
+*.seed
+*.pid.lock
+
+# ─── Docker volumes & local data ───────────────────────────────────────────
+.docker-volumes/
+postgres-data/
+redis-data/
+minio-data/
+elasticsearch-data/
+rabbitmq-data/
+
+# ─── IDE / Editor ──────────────────────────────────────────────────────────
+.vscode/settings.json
+.vscode/launch.json
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ─── Flutter / Dart ────────────────────────────────────────────────────────
+mobile/flutter-app/.dart_tool/
+mobile/flutter-app/.flutter-plugins
+mobile/flutter-app/.flutter-plugins-dependencies
+mobile/flutter-app/build/
+mobile/flutter-app/*.g.dart
+mobile/flutter-app/*.freezed.dart
+
+# ─── Coverage & test artifacts ─────────────────────────────────────────────
+coverage/
+.nyc_output/
+*.lcov
+test-results/
+playwright-report/
+cypress/videos/
+cypress/screenshots/
+
+# ─── Secrets / Keys ────────────────────────────────────────────────────────
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+.secrets/
+
+# ─── OS files ──────────────────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# ─── Kubernetes sensitive overrides ────────────────────────────────────────
+infrastructure/kubernetes/*/secrets.yml
+infrastructure/kubernetes/*/configmap.local.yml
+
+# ─── Terraform state ───────────────────────────────────────────────────────
+infrastructure/terraform/.terraform/
+infrastructure/terraform/*.tfstate
+infrastructure/terraform/*.tfstate.backup
+infrastructure/terraform/*.tfvars
+!infrastructure/terraform/*.tfvars.example
+
+# ─── Uploads / media (managed by MinIO/S3 in prod) ─────────────────────────
+uploads/
+media/

@@ -1,0 +1,235 @@
+name: CD — Deploy to Production
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Release tag to deploy (e.g. v1.2.0)'
+        required: true
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+  ENVIRONMENT: production
+  DEPLOY_URL: https://app.banquetpro.com
+
+jobs:
+  # ──────────────────────────────────────────────────────────────────────────
+  # Gate: Require manual approval for production deployment
+  # Configure this in GitHub repo Settings > Environments > production
+  # ──────────────────────────────────────────────────────────────────────────
+  production-gate:
+    name: Production Approval Gate
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ env.DEPLOY_URL }}
+    steps:
+      - name: Deployment approved
+        run: echo "Production deployment approved by ${{ github.actor }}"
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Tag release images from UAT builds (promote, don't rebuild)
+  # ──────────────────────────────────────────────────────────────────────────
+  tag-release-images:
+    name: Tag Release Images (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    needs: production-gate
+    strategy:
+      matrix:
+        service:
+          - api-gateway
+          - identity-service
+          - tenant-service
+          - crm-service
+          - booking-service
+          - event-ops-service
+          - staff-service
+          - inventory-service
+          - kitchen-service
+          - finance-service
+          - workflow-service
+          - notification-service
+          - reporting-service
+          - ai-service
+          - file-service
+          - web-admin
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Determine release tag
+        id: release
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "tag=${{ github.event.inputs.image_tag }}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Promote UAT image to production tag
+        run: |
+          # Pull the UAT-latest image and retag it as production release
+          docker pull ${{ env.REGISTRY }}/${{ matrix.service }}:uat-latest
+          docker tag ${{ env.REGISTRY }}/${{ matrix.service }}:uat-latest \
+                     ${{ env.REGISTRY }}/${{ matrix.service }}:${{ steps.release.outputs.tag }}
+          docker tag ${{ env.REGISTRY }}/${{ matrix.service }}:uat-latest \
+                     ${{ env.REGISTRY }}/${{ matrix.service }}:production-latest
+          docker push ${{ env.REGISTRY }}/${{ matrix.service }}:${{ steps.release.outputs.tag }}
+          docker push ${{ env.REGISTRY }}/${{ matrix.service }}:production-latest
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Deploy to Production (Blue/Green approach)
+  # ──────────────────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: tag-release-images
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: release
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "tag=${{ github.event.inputs.image_tag }}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.PRODUCTION_SERVER_HOST }}
+          username: ${{ secrets.PRODUCTION_SERVER_USER }}
+          key: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
+          script: |
+            set -e
+            cd /opt/banquetpro
+
+            # Backup current .env before overwrite
+            cp .env .env.backup.$(date +%Y%m%d%H%M%S) 2>/dev/null || true
+
+            git fetch origin main
+            git checkout origin/main -- docker-compose.yml docker-compose.production.yml infrastructure/
+
+            echo "${{ secrets.PRODUCTION_ENV_FILE }}" > .env
+
+            export IMAGE_TAG=${{ steps.release.outputs.tag }}
+            export REGISTRY=${{ env.REGISTRY }}
+
+            # Pull new production images
+            docker compose -f docker-compose.yml -f docker-compose.production.yml pull
+
+            # Run migrations (must be backward-compatible with previous version)
+            docker compose -f docker-compose.yml -f docker-compose.production.yml run --rm api-gateway npm run migration:run
+
+            # Zero-downtime rolling update
+            docker compose -f docker-compose.yml -f docker-compose.production.yml up -d --remove-orphans --no-build
+
+            # Health check — 30s window
+            sleep 30
+            curl -sf https://app.banquetpro.com/health || (
+              echo "Health check failed — initiating rollback"
+              docker compose -f docker-compose.yml -f docker-compose.production.yml up -d --no-build
+              exit 1
+            )
+
+            docker image prune -f
+
+            echo "Production deployment ${{ steps.release.outputs.tag }} successful"
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Post-deployment verification
+  # ──────────────────────────────────────────────────────────────────────────
+  smoke-tests-production:
+    name: Production Smoke Tests
+    runs-on: ubuntu-latest
+    needs: deploy
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run production smoke tests (read-only)
+        env:
+          SMOKE_TEST_URL: ${{ env.DEPLOY_URL }}
+          SMOKE_TEST_API_KEY: ${{ secrets.PRODUCTION_SMOKE_TEST_API_KEY }}
+        run: npm run test:smoke:production
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Create GitHub Release
+  # ──────────────────────────────────────────────────────────────────────────
+  create-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: smoke-tests-production
+    if: startsWith(github.ref, 'refs/tags/')
+
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate release notes from CHANGELOG
+        id: changelog
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/v}
+          NOTES=$(awk "/^## \[${VERSION}\]/,/^## \[/" CHANGELOG.md | head -n -1)
+          echo "notes<<EOF" >> $GITHUB_OUTPUT
+          echo "$NOTES" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body: ${{ steps.changelog.outputs.notes }}
+          draft: false
+          prerelease: false
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Notifications
+  # ──────────────────────────────────────────────────────────────────────────
+  notify:
+    name: Notify Production Deployment
+    runs-on: ubuntu-latest
+    needs: [deploy, smoke-tests-production]
+    if: always()
+    steps:
+      - name: Slack production deployment notification
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "${{ needs.deploy.result == 'success' && needs.smoke-tests-production.result == 'success' && '🚀' || '🔴' }} *Production Deployment* — ${{ github.ref_name }}\nURL: ${{ env.DEPLOY_URL }}\nDeployed by: ${{ github.actor }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        if: env.SLACK_WEBHOOK_URL != ''

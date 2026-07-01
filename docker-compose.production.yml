@@ -1,0 +1,190 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# BanquetPro — Production Environment Override
+# Branch: main  |  Deployed via GitHub Actions after 2-approval PR merge
+#
+# Production uses pre-built images from the container registry.
+# Images are tagged with the Git SHA and the semver release tag.
+# Database and state volumes are managed externally (AWS RDS, ElastiCache, etc.)
+#
+# Usage (on production server):
+#   docker compose -f docker-compose.yml -f docker-compose.production.yml up -d
+#   or:  make env=production up
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  api-gateway:
+    image: ${REGISTRY}/api-gateway:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: warn
+    restart: always
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+
+  identity-service:
+    image: ${REGISTRY}/identity-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: warn
+    restart: always
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+
+  tenant-service:
+    image: ${REGISTRY}/tenant-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+    restart: always
+
+  crm-service:
+    image: ${REGISTRY}/crm-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+    restart: always
+
+  booking-service:
+    image: ${REGISTRY}/booking-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+    restart: always
+    deploy:
+      replicas: 2
+
+  event-ops-service:
+    image: ${REGISTRY}/event-ops-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+    restart: always
+
+  staff-service:
+    image: ${REGISTRY}/staff-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+    restart: always
+
+  inventory-service:
+    image: ${REGISTRY}/inventory-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+    restart: always
+
+  kitchen-service:
+    image: ${REGISTRY}/kitchen-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+    restart: always
+
+  finance-service:
+    image: ${REGISTRY}/finance-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+    restart: always
+    deploy:
+      replicas: 2
+
+  workflow-service:
+    image: ${REGISTRY}/workflow-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+    restart: always
+
+  notification-service:
+    image: ${REGISTRY}/notification-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+      NOTIFICATION_MOCK: "false"
+      PAYMENT_GATEWAY_MODE: live
+    restart: always
+
+  reporting-service:
+    image: ${REGISTRY}/reporting-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+    restart: always
+
+  ai-service:
+    image: ${REGISTRY}/ai-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+      AI_MOCK_RESPONSES: "false"
+    restart: always
+
+  file-service:
+    image: ${REGISTRY}/file-service:${IMAGE_TAG}
+    build: !reset null
+    environment:
+      NODE_ENV: production
+      # Use AWS S3 in production instead of MinIO
+      STORAGE_PROVIDER: s3
+      AWS_S3_BUCKET: ${AWS_S3_BUCKET}
+      AWS_REGION: ${AWS_REGION}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+    restart: always
+
+  web-admin:
+    image: ${REGISTRY}/web-admin:${IMAGE_TAG}
+    build: !reset null
+    volumes: []
+    restart: always
+
+  nginx:
+    volumes:
+      - ./infrastructure/docker/nginx/nginx.production.conf:/etc/nginx/nginx.conf:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+    ports:
+      - "80:80"
+      - "443:443"
+
+  # Production uses managed database services — override volumes to prevent local state
+  postgres:
+    # In production, point DATABASE_URL at AWS RDS / Azure DB for PostgreSQL
+    # Keep this service only as a fallback or remove entirely when using managed DB
+    environment:
+      POSTGRES_DB: banquetpro_production
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+  # Production uses managed Redis (ElastiCache / Azure Cache for Redis)
+  redis:
+    command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+
+  # MinIO disabled in production (use AWS S3)
+  minio:
+    profiles:
+      - local-storage-only
+
+  # Full monitoring
+  prometheus:
+    profiles: []
+
+  grafana:
+    profiles: []
+
+  kibana:
+    profiles: []

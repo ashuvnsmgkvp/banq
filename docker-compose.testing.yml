@@ -1,0 +1,203 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# BanquetPro — Testing Environment Override
+# Branch: develop  |  Auto-deployed via GitHub Actions on push to develop
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.testing.yml up -d
+#   or:  make env=testing up
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  # All NestJS services build the testing stage image
+  api-gateway:
+    build:
+      context: ./services/api-gateway
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+      LOG_LEVEL: debug
+    restart: on-failure
+
+  identity-service:
+    build:
+      context: ./services/identity-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+      LOG_LEVEL: debug
+    restart: on-failure
+
+  tenant-service:
+    build:
+      context: ./services/tenant-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+    restart: on-failure
+
+  crm-service:
+    build:
+      context: ./services/crm-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+    restart: on-failure
+
+  booking-service:
+    build:
+      context: ./services/booking-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+    restart: on-failure
+
+  event-ops-service:
+    build:
+      context: ./services/event-ops-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+    restart: on-failure
+
+  staff-service:
+    build:
+      context: ./services/staff-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+    restart: on-failure
+
+  inventory-service:
+    build:
+      context: ./services/inventory-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+    restart: on-failure
+
+  kitchen-service:
+    build:
+      context: ./services/kitchen-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+    restart: on-failure
+
+  finance-service:
+    build:
+      context: ./services/finance-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+    restart: on-failure
+
+  workflow-service:
+    build:
+      context: ./services/workflow-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+    restart: on-failure
+
+  notification-service:
+    build:
+      context: ./services/notification-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+      # Use sandbox/mock integrations in testing
+      NOTIFICATION_MOCK: "true"
+    restart: on-failure
+
+  reporting-service:
+    build:
+      context: ./services/reporting-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+    restart: on-failure
+
+  ai-service:
+    build:
+      context: ./services/ai-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+      AI_MOCK_RESPONSES: "true"
+    restart: on-failure
+
+  file-service:
+    build:
+      context: ./services/file-service
+      target: production
+      args:
+        BUILD_ENV: testing
+    environment:
+      NODE_ENV: testing
+    restart: on-failure
+
+  web-admin:
+    build:
+      context: ./frontend/web-admin
+      target: production
+      args:
+        VITE_APP_ENV: testing
+    volumes: []   # No source mounts in testing — use built image
+
+  # Nginx in testing uses the testing config with debug headers
+  nginx:
+    volumes:
+      - ./infrastructure/docker/nginx/nginx.testing.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "80:80"
+
+  # PostgreSQL: separate testing database
+  postgres:
+    environment:
+      POSTGRES_DB: banquetpro_testing
+
+  # Smaller Elasticsearch for testing
+  elasticsearch:
+    environment:
+      - ES_JAVA_OPTS=-Xms256m -Xmx256m
+
+  # Disable monitoring stack in testing (reduces resource usage)
+  prometheus:
+    profiles:
+      - monitoring
+
+  grafana:
+    profiles:
+      - monitoring
+
+  kibana:
+    profiles:
+      - monitoring

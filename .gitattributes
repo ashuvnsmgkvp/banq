@@ -1,0 +1,22 @@
+# Ensure consistent line endings across OS
+* text=auto eol=lf
+
+# Force binary handling for these types
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.exe binary
+*.dll binary
+
+# Force LF for shell scripts even on Windows
+*.sh text eol=lf
+Makefile text eol=lf
+Dockerfile text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sql text eol=lf

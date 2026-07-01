@@ -1,0 +1,243 @@
+name: CI — Build, Lint & Test
+
+on:
+  push:
+    branches: [develop, uat, main, 'feature/**', 'bugfix/**', 'hotfix/**', 'release/**']
+  pull_request:
+    branches: [develop, uat, main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '20'
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  # ──────────────────────────────────────────────────────────────────────────
+  # 1. Code Quality
+  # ──────────────────────────────────────────────────────────────────────────
+  lint-and-type-check:
+    name: Lint & Type Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: TypeScript type check
+        run: npm run type-check
+
+      - name: Check formatting (Prettier)
+        run: npm run format:check
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 2. Unit & Integration Tests
+  # ──────────────────────────────────────────────────────────────────────────
+  test:
+    name: Unit & Integration Tests
+    runs-on: ubuntu-latest
+    needs: lint-and-type-check
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: banquetpro_test
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: banquetpro_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run database migrations
+        env:
+          DATABASE_URL: postgresql://banquetpro_test:test_password@localhost:5432/banquetpro_test
+        run: npm run migration:run
+
+      - name: Run unit tests with coverage
+        env:
+          DATABASE_URL: postgresql://banquetpro_test:test_password@localhost:5432/banquetpro_test
+          REDIS_URL: redis://localhost:6379
+          JWT_SECRET: test_jwt_secret_at_least_64_chars_long_xxxxxxxxxxxxxxxxxxxxxxxxxxx
+          JWT_REFRESH_SECRET: test_refresh_secret_at_least_64_chars_long_xxxxxxxxxxxxxxxxx
+          NODE_ENV: test
+        run: npm run test:cov
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./coverage/lcov.info
+          fail_ci_if_error: false
+
+      - name: Check coverage threshold (80%)
+        run: npm run test:cov:check
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 3. Docker Build Validation
+  # ──────────────────────────────────────────────────────────────────────────
+  docker-build:
+    name: Docker Build (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    needs: lint-and-type-check
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - api-gateway
+          - identity-service
+          - tenant-service
+          - crm-service
+          - booking-service
+          - event-ops-service
+          - staff-service
+          - inventory-service
+          - kitchen-service
+          - finance-service
+          - workflow-service
+          - notification-service
+          - reporting-service
+          - ai-service
+          - file-service
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build ${{ matrix.service }} image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./services/${{ matrix.service }}
+          target: production
+          push: false
+          tags: ${{ env.REGISTRY }}/${{ matrix.service }}:ci-test
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 4. Security Scanning
+  # ──────────────────────────────────────────────────────────────────────────
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: lint-and-type-check
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner (filesystem)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-results.sarif'
+        if: always()
+
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 5. E2E Tests (on PRs to develop/uat/main only)
+  # ──────────────────────────────────────────────────────────────────────────
+  e2e-tests:
+    name: E2E Tests
+    runs-on: ubuntu-latest
+    needs: [test, docker-build]
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start testing environment
+        run: |
+          cp .env.testing.example .env
+          docker compose -f docker-compose.yml -f docker-compose.testing.yml up -d --wait
+        env:
+          POSTGRES_PASSWORD: ci_test_password
+          REDIS_PASSWORD: ci_redis_password
+          RABBITMQ_PASSWORD: ci_rabbitmq_password
+          JWT_SECRET: ci_jwt_secret_64_chars_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+          JWT_REFRESH_SECRET: ci_refresh_secret_64_chars_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+      - name: Wait for services to be healthy
+        run: |
+          timeout 120 bash -c 'until curl -sf http://localhost:3000/health; do sleep 2; done'
+
+      - name: Run E2E tests (Playwright)
+        run: npm run test:e2e
+
+      - name: Upload E2E test report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-report
+          path: playwright-report/
+          retention-days: 7
+
+      - name: Stop testing environment
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.testing.yml down -v
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 6. CI Status Gate
+  # ──────────────────────────────────────────────────────────────────────────
+  ci-status:
+    name: CI Status Gate
+    runs-on: ubuntu-latest
+    needs: [lint-and-type-check, test, docker-build, security-scan]
+    if: always()
+    steps:
+      - name: Check all required jobs passed
+        run: |
+          if [[ "${{ needs.lint-and-type-check.result }}" != "success" ]] || \
+             [[ "${{ needs.test.result }}" != "success" ]] || \
+             [[ "${{ needs.docker-build.result }}" != "success" ]]; then
+            echo "One or more CI jobs failed"
+            exit 1
+          fi
+          echo "All CI checks passed"

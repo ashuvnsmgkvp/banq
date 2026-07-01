@@ -1,0 +1,397 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# BanquetPro — Base Docker Compose
+# Shared service definitions. Environment-specific files override this.
+#
+# Usage:
+#   Local dev:   docker compose up -d
+#   Testing:     docker compose -f docker-compose.yml -f docker-compose.testing.yml up -d
+#   UAT:         docker compose -f docker-compose.yml -f docker-compose.uat.yml up -d
+#   Production:  docker compose -f docker-compose.yml -f docker-compose.production.yml up -d
+# ─────────────────────────────────────────────────────────────────────────────
+
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  networks:
+    - banquetpro-network
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-nestjs-defaults: &nestjs-defaults
+  <<: *service-defaults
+  build:
+    context: .
+    target: development
+  environment:
+    NODE_ENV: ${NODE_ENV:-development}
+    DATABASE_URL: ${DATABASE_URL}
+    REDIS_URL: ${REDIS_URL}
+    RABBITMQ_URL: ${RABBITMQ_URL}
+    JWT_SECRET: ${JWT_SECRET}
+    JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    rabbitmq:
+      condition: service_healthy
+
+services:
+  # ──────────────────────────────────────────────────────────────────────────
+  # Infrastructure Services
+  # ──────────────────────────────────────────────────────────────────────────
+
+  postgres:
+    <<: *service-defaults
+    image: postgres:16-alpine
+    container_name: banquetpro-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-banquetpro}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-banquetpro}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infrastructure/docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-banquetpro}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  redis:
+    <<: *service-defaults
+    image: redis:7-alpine
+    container_name: banquetpro-redis
+    command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes
+    volumes:
+      - redis-data:/data
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    <<: *service-defaults
+    image: rabbitmq:3.13-management-alpine
+    container_name: banquetpro-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-banquetpro}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_VHOST:-banquetpro}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+  elasticsearch:
+    <<: *service-defaults
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.13.0
+    container_name: banquetpro-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - xpack.security.enabled=false
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+    volumes:
+      - elasticsearch-data:/usr/share/elasticsearch/data
+    ports:
+      - "${ELASTICSEARCH_PORT:-9200}:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -v '\"status\":\"red\"'"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  minio:
+    <<: *service-defaults
+    image: minio/minio:latest
+    container_name: banquetpro-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-banquetpro}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio-data:/data
+    ports:
+      - "${MINIO_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Application Services
+  # ──────────────────────────────────────────────────────────────────────────
+
+  api-gateway:
+    <<: *nestjs-defaults
+    container_name: banquetpro-api-gateway
+    build:
+      context: ./services/api-gateway
+      target: development
+    environment:
+      PORT: 3000
+      SERVICE_NAME: api-gateway
+    ports:
+      - "${API_GATEWAY_PORT:-3000}:3000"
+
+  identity-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-identity
+    build:
+      context: ./services/identity-service
+      target: development
+    environment:
+      PORT: 3001
+      SERVICE_NAME: identity-service
+
+  tenant-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-tenant
+    build:
+      context: ./services/tenant-service
+      target: development
+    environment:
+      PORT: 3002
+      SERVICE_NAME: tenant-service
+
+  crm-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-crm
+    build:
+      context: ./services/crm-service
+      target: development
+    environment:
+      PORT: 3003
+      SERVICE_NAME: crm-service
+
+  booking-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-booking
+    build:
+      context: ./services/booking-service
+      target: development
+    environment:
+      PORT: 3004
+      SERVICE_NAME: booking-service
+
+  event-ops-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-event-ops
+    build:
+      context: ./services/event-ops-service
+      target: development
+    environment:
+      PORT: 3005
+      SERVICE_NAME: event-ops-service
+
+  staff-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-staff
+    build:
+      context: ./services/staff-service
+      target: development
+    environment:
+      PORT: 3006
+      SERVICE_NAME: staff-service
+
+  inventory-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-inventory
+    build:
+      context: ./services/inventory-service
+      target: development
+    environment:
+      PORT: 3007
+      SERVICE_NAME: inventory-service
+
+  kitchen-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-kitchen
+    build:
+      context: ./services/kitchen-service
+      target: development
+    environment:
+      PORT: 3008
+      SERVICE_NAME: kitchen-service
+
+  finance-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-finance
+    build:
+      context: ./services/finance-service
+      target: development
+    environment:
+      PORT: 3009
+      SERVICE_NAME: finance-service
+
+  workflow-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-workflow
+    build:
+      context: ./services/workflow-service
+      target: development
+    environment:
+      PORT: 3010
+      SERVICE_NAME: workflow-service
+
+  notification-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-notification
+    build:
+      context: ./services/notification-service
+      target: development
+    environment:
+      PORT: 3011
+      SERVICE_NAME: notification-service
+      SMTP_HOST: ${SMTP_HOST}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER}
+      SMTP_PASS: ${SMTP_PASS}
+      WHATSAPP_API_KEY: ${WHATSAPP_API_KEY}
+      SMS_API_KEY: ${SMS_API_KEY}
+
+  reporting-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-reporting
+    build:
+      context: ./services/reporting-service
+      target: development
+    environment:
+      PORT: 3012
+      SERVICE_NAME: reporting-service
+      ELASTICSEARCH_URL: ${ELASTICSEARCH_URL}
+
+  ai-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-ai
+    build:
+      context: ./services/ai-service
+      target: development
+    environment:
+      PORT: 3013
+      SERVICE_NAME: ai-service
+
+  file-service:
+    <<: *nestjs-defaults
+    container_name: banquetpro-file
+    build:
+      context: ./services/file-service
+      target: development
+    environment:
+      PORT: 3014
+      SERVICE_NAME: file-service
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio}
+      MINIO_PORT: ${MINIO_PORT:-9000}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-banquetpro}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Frontend
+  # ──────────────────────────────────────────────────────────────────────────
+
+  web-admin:
+    <<: *service-defaults
+    container_name: banquetpro-web-admin
+    build:
+      context: ./frontend/web-admin
+      target: development
+    environment:
+      VITE_API_URL: ${VITE_API_URL:-http://localhost:3000}
+      VITE_APP_ENV: ${NODE_ENV:-development}
+    ports:
+      - "${WEB_ADMIN_PORT:-8080}:8080"
+    volumes:
+      - ./frontend/web-admin/src:/app/src
+      - ./frontend/web-admin/public:/app/public
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Monitoring & Observability
+  # ──────────────────────────────────────────────────────────────────────────
+
+  prometheus:
+    <<: *service-defaults
+    image: prom/prometheus:latest
+    container_name: banquetpro-prometheus
+    volumes:
+      - ./infrastructure/docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.retention.time=15d'
+
+  grafana:
+    <<: *service-defaults
+    image: grafana/grafana:latest
+    container_name: banquetpro-grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infrastructure/docker/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./infrastructure/docker/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    ports:
+      - "${GRAFANA_PORT:-3001}:3000"
+    depends_on:
+      - prometheus
+
+  kibana:
+    <<: *service-defaults
+    image: docker.elastic.co/kibana/kibana:8.13.0
+    container_name: banquetpro-kibana
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]'
+    ports:
+      - "${KIBANA_PORT:-5601}:5601"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+  nginx:
+    <<: *service-defaults
+    image: nginx:alpine
+    container_name: banquetpro-nginx
+    volumes:
+      - ./infrastructure/docker/nginx/nginx.dev.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "${NGINX_PORT:-80}:80"
+    depends_on:
+      - api-gateway
+      - web-admin
+
+networks:
+  banquetpro-network:
+    driver: bridge
+    name: banquetpro-network
+
+volumes:
+  postgres-data:
+  redis-data:
+  rabbitmq-data:
+  elasticsearch-data:
+  minio-data:
+  prometheus-data:
+  grafana-data:

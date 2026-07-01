@@ -1,0 +1,173 @@
+name: CD — Deploy to UAT
+
+on:
+  push:
+    branches: [uat]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Docker image tag to deploy (default: latest testing-* tag)'
+        required: false
+
+concurrency:
+  group: deploy-uat
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+  IMAGE_TAG: uat-${{ github.sha }}
+  ENVIRONMENT: uat
+  DEPLOY_URL: https://uat.banquetpro.com
+
+jobs:
+  build-and-push:
+    name: Build & Push Images (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service:
+          - api-gateway
+          - identity-service
+          - tenant-service
+          - crm-service
+          - booking-service
+          - event-ops-service
+          - staff-service
+          - inventory-service
+          - kitchen-service
+          - finance-service
+          - workflow-service
+          - notification-service
+          - reporting-service
+          - ai-service
+          - file-service
+          - web-admin
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Determine build context
+        id: context
+        run: |
+          if [[ "${{ matrix.service }}" == "web-admin" ]]; then
+            echo "context=./frontend/web-admin" >> $GITHUB_OUTPUT
+          else
+            echo "context=./services/${{ matrix.service }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build and push ${{ matrix.service }}
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ steps.context.outputs.context }}
+          target: production
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ matrix.service }}:${{ env.IMAGE_TAG }}
+            ${{ env.REGISTRY }}/${{ matrix.service }}:uat-latest
+          cache-from: type=gha,scope=${{ matrix.service }}-uat
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}-uat
+          build-args: |
+            BUILD_ENV=uat
+            GIT_SHA=${{ github.sha }}
+
+  deploy:
+    name: Deploy to UAT
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment:
+      name: uat
+      url: ${{ env.DEPLOY_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.UAT_SERVER_HOST }}
+          username: ${{ secrets.UAT_SERVER_USER }}
+          key: ${{ secrets.UAT_SSH_PRIVATE_KEY }}
+          script: |
+            set -e
+            cd /opt/banquetpro
+
+            git fetch origin uat
+            git checkout origin/uat -- docker-compose.yml docker-compose.uat.yml infrastructure/
+
+            echo "${{ secrets.UAT_ENV_FILE }}" > .env
+            export IMAGE_TAG=${{ env.IMAGE_TAG }}
+            export REGISTRY=${{ env.REGISTRY }}
+
+            docker compose -f docker-compose.yml -f docker-compose.uat.yml pull
+
+            # Pre-deployment DB migration (with rollback awareness)
+            docker compose -f docker-compose.yml -f docker-compose.uat.yml run --rm api-gateway npm run migration:run
+
+            docker compose -f docker-compose.yml -f docker-compose.uat.yml up -d --remove-orphans
+
+            sleep 20
+            curl -sf https://uat.banquetpro.com/health || (docker compose logs api-gateway && exit 1)
+
+            docker image prune -f
+
+  regression-tests:
+    name: Regression Tests on UAT
+    runs-on: ubuntu-latest
+    needs: deploy
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run regression test suite
+        env:
+          TEST_BASE_URL: ${{ env.DEPLOY_URL }}
+          TEST_ADMIN_EMAIL: ${{ secrets.UAT_ADMIN_EMAIL }}
+          TEST_ADMIN_PASSWORD: ${{ secrets.UAT_ADMIN_PASSWORD }}
+        run: npm run test:regression
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: uat-regression-results
+          path: test-results/
+          retention-days: 14
+
+  notify:
+    name: Notify UAT Deployment
+    runs-on: ubuntu-latest
+    needs: [deploy, regression-tests]
+    if: always()
+    steps:
+      - name: Send UAT deployment notification
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "${{ needs.deploy.result == 'success' && needs.regression-tests.result == 'success' && '✅' || '❌' }} *UAT Deployment* — Ready for client testing\nBranch: `${{ github.ref_name }}` @ `${{ github.sha }}`\nURL: ${{ env.DEPLOY_URL }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        if: env.SLACK_WEBHOOK_URL != ''
